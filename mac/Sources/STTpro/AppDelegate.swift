@@ -48,10 +48,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .store(in: &cancellables)
 
         Log.info("STTpro started (\(Bundle.main.bundleIdentifier ?? "unbundled"))")
+        syncLaunchAtLogin()
         runFirstLaunchChecks()
     }
 
     // MARK: - First run
+
+    /// Keeps the macOS login item in step with the "Launch at login" setting.
+    /// Re-registering on every launch repairs it after the app is reinstalled
+    /// or moved, which can silently drop the registration.
+    private func syncLaunchAtLogin() {
+        let service = SMAppService.mainApp
+        Log.info("Login item status: \(service.status.rawValue) (setting: \(store.settings.launchAtLogin))")
+        if store.settings.launchAtLogin {
+            guard service.status != .enabled else { return }
+            do {
+                try service.register()
+                Log.info("Registered login item (status now \(service.status.rawValue))")
+            } catch {
+                Log.error("Couldn't register login item", error)
+            }
+        } else if service.status == .enabled {
+            // Turned on elsewhere (System Settings) — reflect it in our setting.
+            store.settings.launchAtLogin = true
+        }
+    }
 
     private func runFirstLaunchChecks() {
         let s = store.settings
