@@ -66,8 +66,9 @@ public class WhisperApiProvider : ISttProvider
             content.Add(new StringContent(languageHint), "language");
         }
 
-        // Request verbose JSON to get language detection, duration, and no_speech_prob
-        content.Add(new StringContent("verbose_json"), "response_format");
+        // Whisper models return language, duration and no_speech_prob in verbose JSON; the gpt-4o
+        // transcribe models only support plain JSON (and return nothing for silence instead).
+        content.Add(new StringContent(SupportsVerboseJson ? "verbose_json" : "json"), "response_format");
 
         var endpoint = $"{_baseUrl}/audio/transcriptions";
         FileLogger.Info($"Calling Whisper API: endpoint={endpoint}, model={_model}, language={languageHint ?? "auto"}, attempt={attempt}");
@@ -108,15 +109,23 @@ public class WhisperApiProvider : ISttProvider
             noSpeechProb = totalDuration > 0 ? weightedSum / totalDuration : segs.Max(s => s.NoSpeechProb);
         }
 
-        FileLogger.Info($"Whisper: no_speech_prob={noSpeechProb:F3}, duration={result?.Duration:F1}s");
+        var text = result?.Text?.Trim() ?? "";
+        if (!SupportsVerboseJson && text.Length == 0)
+            noSpeechProb = 1.0; // these models answer silence with an empty transcript
+
+        // Plain JSON has no duration: take it from the audio (it drives the usage stats).
+        double seconds = result?.Duration ?? Math.Max(0, (audio.Length - 44) / 32000.0);
+        FileLogger.Info($"Whisper: no_speech_prob={noSpeechProb:F3}, duration={seconds:F1}s");
 
         return new SttResult(
-            Text: result?.Text?.Trim() ?? "",
-            DetectedLanguage: result?.Language ?? "unknown",
-            Duration: TimeSpan.FromSeconds(result?.Duration ?? 0),
+            Text: text,
+            DetectedLanguage: result?.Language ?? languageHint ?? "unknown",
+            Duration: TimeSpan.FromSeconds(seconds),
             Confidence: 1.0,
             NoSpeechProbability: noSpeechProb);
     }
+
+    private bool SupportsVerboseJson => !_model.StartsWith("gpt-", StringComparison.OrdinalIgnoreCase);
 
     // 429 also means "too many requests right now", which passes; only an exhausted quota is about the key.
     private static bool IsKeyRejected(int status, string? code) =>

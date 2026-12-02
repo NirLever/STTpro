@@ -133,8 +133,9 @@ public partial class SettingsWindow : Window
     private static readonly Dictionary<string, string> ModelDescriptions = new()
     {
         // STT models
-        ["whisper-1"] = "OpenAI's original Whisper. Reliable and widely tested. ~$0.006/min.",
+        ["gpt-4o-mini-transcribe"] = "Fastest OpenAI option (about twice as fast as whisper-1) and doesn't invent words for silence. ~$0.003/min.",
         ["gpt-4o-transcribe"] = "GPT-4o-based transcription. Higher accuracy, better context understanding. ~$0.006/min.",
+        ["whisper-1"] = "OpenAI's original Whisper. Slower, and may type \"you\" for silence. ~$0.006/min.",
         ["whisper-large-v3"] = "Whisper Large V3 on Groq. High quality, very fast. Free tier available.",
         ["whisper-large-v3-turbo"] = "Faster variant of Whisper V3. Best speed/accuracy balance. Free tier available.",
         ["distil-whisper-large-v3-en"] = "English-only optimized Whisper. Fastest for English audio. Free tier available.",

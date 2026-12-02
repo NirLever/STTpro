@@ -16,11 +16,11 @@ public sealed record SttRetryPolicy(
     Func<double, TimeSpan> AttemptTimeout,
     TimeSpan[] Backoff)
 {
-    /// <summary>For cloud APIs, which normally answer in 1–3 seconds.</summary>
+    /// <summary>For cloud APIs. gpt-4o-mini-transcribe measured 0.5–1.7s, whisper-1 1–2.8s.</summary>
     public static readonly SttRetryPolicy Cloud = new(
         MaxAttempts: 4,
         Deadline: TimeSpan.FromSeconds(40),
-        HedgeAfter: seconds => TimeSpan.FromSeconds(Math.Clamp(2.5 + seconds * 0.25, 2.5, 10)),
+        HedgeAfter: seconds => TimeSpan.FromSeconds(Math.Clamp(1.5 + seconds * 0.1, 1.5, 6)),
         AttemptTimeout: seconds => TimeSpan.FromSeconds(Math.Clamp(10 + seconds * 0.5, 10, 30)),
         Backoff: new[] { 0.3, 1.0, 2.0 }.Select(TimeSpan.FromSeconds).ToArray());
 

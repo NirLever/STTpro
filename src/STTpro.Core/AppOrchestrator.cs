@@ -451,6 +451,12 @@ public class AppOrchestrator : IDisposable
     {
         try
         {
+            if (!Audio.SpeechCheck.HasSound(chunk.ToArray()))
+            {
+                FileLogger.Info($"Chunk {sequence} has no sound — not sent for transcription.");
+                return;
+            }
+
             // The provider retries and races requests itself (SttRetryPolicy).
             var result = await _sttFactory.Create().TranscribeAsync(chunk, _settings.Current.LanguageHint);
 
@@ -571,7 +577,11 @@ public class AppOrchestrator : IDisposable
 
         SttResult? result = null;
         Exception? finalError = null;
-        if (finalTooShort)
+        // The tail after the last pause is often silent: don't wait a round trip to learn that.
+        bool finalSilent = !finalTooShort && !Audio.SpeechCheck.HasSound(audioStream.ToArray());
+        if (finalSilent)
+            FileLogger.Info("Final segment has no sound — not sent for transcription.");
+        if (finalTooShort || finalSilent)
         {
             // Use an empty silence result — actual text comes from accumulated chunks
             // Confidence=1.0 (we're certain it's empty), NoSpeechProbability=1.0 (treated as silence)
@@ -745,7 +755,8 @@ public class AppOrchestrator : IDisposable
         usage.TranscriptionCount++;
         usage.TotalAudioMinutes += result.Duration.TotalMinutes;
         if (_sttFactory.ActiveProviderType != "local")
-            usage.TotalWhisperCost += result.Duration.TotalMinutes * 0.006;
+            usage.TotalWhisperCost += result.Duration.TotalMinutes *
+                (_settings.Current.SttProvider.Model == "gpt-4o-mini-transcribe" ? 0.003 : 0.006);
 
         // Apply GPT post-processing if a prompt was selected
         string usedPromptName = "";

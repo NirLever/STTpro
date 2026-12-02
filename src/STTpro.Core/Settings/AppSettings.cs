@@ -76,7 +76,7 @@ public class AppSettings
     {
         ProviderType = "openai",
         ApiKeySlot = "default",
-        Model = "whisper-1"
+        Model = "gpt-4o-mini-transcribe"
     };
 
     /// <summary>
@@ -199,7 +199,7 @@ public class AppSettings
     public void MigrateLegacySettings()
     {
         // Migrate old WhisperModel → SttProvider.Model
-        if (!string.IsNullOrEmpty(WhisperModel) && SttProvider.Model == "whisper-1")
+        if (!string.IsNullOrEmpty(WhisperModel) && SttProvider.Model is "whisper-1" or "gpt-4o-mini-transcribe")
         {
             SttProvider.Model = WhisperModel;
             WhisperModel = null;
@@ -227,7 +227,7 @@ public static class ApiProviders
 {
     public static readonly IReadOnlyList<ProviderPreset> SttPresets = new[]
     {
-        new ProviderPreset("openai", "OpenAI", "https://api.openai.com/v1", new[] { "whisper-1", "gpt-4o-transcribe" }, SupportsStt: true, SupportsLlm: true),
+        new ProviderPreset("openai", "OpenAI", "https://api.openai.com/v1", new[] { "gpt-4o-mini-transcribe", "gpt-4o-transcribe", "whisper-1" }, SupportsStt: true, SupportsLlm: true),
         new ProviderPreset("groq", "Groq", "https://api.groq.com/openai/v1", new[] { "whisper-large-v3", "whisper-large-v3-turbo", "distil-whisper-large-v3-en" }, SupportsStt: true, SupportsLlm: true),
         new ProviderPreset("gemini", "Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", new[] { "gemini-2.0-flash" }, SupportsStt: true, SupportsLlm: true),
         new ProviderPreset("local", "Local Whisper (this PC)", "http://127.0.0.1:8917/v1", new[] { "large-v3", "large-v3-turbo" }, SupportsStt: true, SupportsLlm: false),
