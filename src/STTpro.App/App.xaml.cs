@@ -162,6 +162,7 @@ public partial class App : Application
         services.AddSingleton<IGlobalHotkeyService, GlobalHotkeyService>();
 
         // STT & Post-processing
+        services.AddSingleton<LocalWhisperServer>();
         services.AddSingleton<SttProviderFactory>();
         services.AddSingleton<GptPostProcessor>();
 

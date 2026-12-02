@@ -139,6 +139,9 @@ public partial class SettingsWindow : Window
         ["whisper-large-v3-turbo"] = "Faster variant of Whisper V3. Best speed/accuracy balance. Free tier available.",
         ["distil-whisper-large-v3-en"] = "English-only optimized Whisper. Fastest for English audio. Free tier available.",
 
+        ["large-v3"] = "Whisper Large V3 on this PC. Free and private, best accuracy. Uses ~2 GB of GPU memory.",
+        ["large-v3-turbo"] = "Smaller Whisper V3 on this PC. Free and private. Downloads on first use.",
+
         // OpenAI LLM models
         ["gpt-4o-mini"] = "Fast and cheap. Great for simple cleanup and formatting. ~$0.15/$0.60 per 1M tokens.",
         ["gpt-4.1-nano"] = "Smallest GPT-4.1. Ultra-fast, lowest cost. Good for basic text cleanup. ~$0.10/$0.40 per 1M tokens.",

@@ -38,17 +38,27 @@ public class AppOrchestrator : IDisposable
 
     // Chunked transcription state
     // How long to wait for straggling chunk transcriptions before finishing without them.
-    private const int ChunkWaitGraceSeconds = 8;
+    // Chunks retry on their own (SttRetryPolicy, at most 40s) and started earlier, so this is rarely reached.
+    private const int ChunkWaitGraceSeconds = 15;
+    // Longer than SttRetryPolicy.Cloud.Deadline, so the policy reports the real error first.
+    private const int FinalWaitSeconds = 45;
     // Last-resort recovery: if a cycle is wedged this long, force back to Idle so the user
     // never has to restart the app (this happened 9 times in the logs).
     private const int StuckRecoverySeconds = 90;
+    // Local Whisper on the CPU can take longer than the audio itself, so it gets more time.
+    private const int LocalWaitSeconds = 240;
+    private const int LocalStuckRecoverySeconds = 2 * LocalWaitSeconds + 60;
 
     private DateTime _stateSinceUtc = DateTime.UtcNow;
     private System.Threading.Timer? _watchdog;
 
     // Chunks whose transcription failed outright; used to warn that the paste is incomplete.
     private int _chunkFailures;
-    private readonly List<string> _chunkResults = new();
+    // Keyed by position in the recording: retried chunks can finish out of order.
+    private readonly SortedDictionary<int, string> _chunkResults = new();
+    // Which recording a chunk belongs to, so a late chunk never lands in the next recording.
+    private int _recordingGeneration;
+    private int _chunkSequence;
     private readonly List<Task> _chunkTasks = new();
 
     public AppState State => _state;
@@ -136,6 +146,9 @@ public class AppOrchestrator : IDisposable
             FileLogger.Error("Failed to start audio listening", ex);
             _notifications.ShowError($"Microphone error: {ex.Message}");
         }
+
+        _sttFactory.LocalFallbackStarted += OnLocalFallbackStarted;
+        _sttFactory.WarmUp();
 
         // Listen for silence to do chunked transcription
         _audio.SilenceDetected += OnSilenceDetected;
@@ -305,6 +318,17 @@ public class AppOrchestrator : IDisposable
         }
     }
 
+    private void OnLocalFallbackStarted(string reason) =>
+        _notifications.ShowInfo($"{reason} Using local Whisper until the API key is changed.");
+
+    /// <summary>Waits for transcription work, allowing more time if local Whisper is doing it.</summary>
+    private async Task<bool> WaitForSttAsync(Task work, int seconds)
+    {
+        if (await Task.WhenAny(work, Task.Delay(TimeSpan.FromSeconds(seconds))) == work) return true;
+        if (!_sttFactory.IsLocalInUse) return false;
+        return await Task.WhenAny(work, Task.Delay(TimeSpan.FromSeconds(LocalWaitSeconds - seconds))) == work;
+    }
+
     private void StartRecording()
     {
         try
@@ -313,9 +337,16 @@ public class AppOrchestrator : IDisposable
             _recordingStartWindowHwnd = NativeMethods.GetForegroundWindow();
             FileLogger.Info($"Captured target window: 0x{_recordingStartWindowHwnd:X} ({GetWindowName(_recordingStartWindowHwnd)})");
 
+            _sttFactory.WarmUp();
+
             // Clear chunk state
             _chunkFailures = 0;
-            lock (_chunkResults) { _chunkResults.Clear(); }
+            lock (_chunkResults)
+            {
+                _chunkResults.Clear();
+                _recordingGeneration++;
+                _chunkSequence = 0;
+            }
             lock (_chunkTasks) { _chunkTasks.Clear(); }
 
             _audio.StartRecording();
@@ -401,7 +432,13 @@ public class AppOrchestrator : IDisposable
 
         FileLogger.Info($"Silence detected — splitting audio chunk ({chunk.Length} bytes) for background transcription");
 
-        var task = TranscribeChunkAsync(chunk);
+        int sequence, generation;
+        lock (_chunkResults)
+        {
+            sequence = ++_chunkSequence;
+            generation = _recordingGeneration;
+        }
+        var task = TranscribeChunkAsync(chunk, sequence, generation);
         lock (_chunkTasks) { _chunkTasks.Add(task); }
     }
 
@@ -410,52 +447,70 @@ public class AppOrchestrator : IDisposable
     /// failure must not silently drop them — previously one failed request meant that part of
     /// the dictation vanished and only the final segment got pasted.
     /// </summary>
-    private async Task TranscribeChunkAsync(MemoryStream chunk)
+    private async Task TranscribeChunkAsync(MemoryStream chunk, int sequence, int generation)
     {
-        const int maxAttempts = 3;
         try
         {
-            for (int attempt = 1; attempt <= maxAttempts; attempt++)
-            {
-                try
-                {
-                    chunk.Position = 0; // rewind so a retry re-sends the same audio
-                    var provider = _sttFactory.Create();
-                    var result = await provider.TranscribeAsync(chunk, _settings.Current.LanguageHint);
+            // The provider retries and races requests itself (SttRetryPolicy).
+            var result = await _sttFactory.Create().TranscribeAsync(chunk, _settings.Current.LanguageHint);
 
-                    // Filter silence hallucinations in chunks too
-                    if (result.NoSpeechProbability > _settings.Current.SilenceThreshold)
-                    {
-                        FileLogger.Info($"Chunk skipped: no_speech_prob={result.NoSpeechProbability:F3} (silence/noise)");
-                    }
-                    else if (!string.IsNullOrWhiteSpace(result.Text))
-                    {
-                        var processed = Stt.PunctuationReplacer.Apply(result.Text);
-                        lock (_chunkResults)
-                        {
-                            _chunkResults.Add(processed);
-                        }
-                        FileLogger.Info($"Chunk transcription complete: \"{processed}\"");
-                    }
-                    return; // success
-                }
-                catch (Exception ex) when (attempt < maxAttempts)
+            // Filter silence hallucinations in chunks too
+            if (result.NoSpeechProbability > _settings.Current.SilenceThreshold)
+            {
+                FileLogger.Info($"Chunk {sequence} skipped: no_speech_prob={result.NoSpeechProbability:F3} (silence/noise)");
+            }
+            else if (!string.IsNullOrWhiteSpace(result.Text))
+            {
+                var processed = Stt.PunctuationReplacer.Apply(result.Text);
+                lock (_chunkResults)
                 {
-                    FileLogger.Info($"Chunk transcription attempt {attempt}/{maxAttempts} failed ({ex.GetType().Name}) — retrying.");
-                    await Task.Delay(250 * attempt);
+                    if (generation != _recordingGeneration)
+                    {
+                        FileLogger.Info($"Chunk {sequence} arrived after its recording was finished — dropped.");
+                        return;
+                    }
+                    _chunkResults[sequence] = processed;
                 }
+                FileLogger.Info($"Chunk {sequence} transcription complete: \"{processed}\"");
             }
         }
         catch (Exception ex)
         {
-            // All attempts failed: this part of the recording is lost. Count it so the user
-            // is told the paste is incomplete instead of silently getting only the last part.
-            System.Threading.Interlocked.Increment(ref _chunkFailures);
-            FileLogger.Error($"Chunk transcription failed after {maxAttempts} attempts — part of this recording is missing", ex);
+            // This part of the recording could not be transcribed. Keep its audio, and count it so
+            // the user is told the paste is incomplete instead of silently getting only the rest.
+            FileLogger.Error($"Chunk {sequence} transcription failed — part of this recording is missing", ex);
+            SaveFailedAudio(chunk.ToArray(), $"part{sequence}");
+            lock (_chunkResults)
+            {
+                if (generation == _recordingGeneration)
+                    System.Threading.Interlocked.Increment(ref _chunkFailures);
+            }
         }
         finally
         {
             chunk.Dispose();
+        }
+    }
+
+    private static readonly string FailedAudioDir = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "STTpro", "failed-audio");
+
+    /// <summary>Keeps audio that could not be transcribed, so the words are never simply lost.</summary>
+    private static void SaveFailedAudio(byte[] wav, string part)
+    {
+        try
+        {
+            Directory.CreateDirectory(FailedAudioDir);
+            var path = Path.Combine(FailedAudioDir, $"{DateTime.Now:yyyyMMdd-HHmmss-fff}-{part}.wav");
+            File.WriteAllBytes(path, wav);
+            FileLogger.Info($"Saved untranscribed audio: {path}");
+            foreach (var old in new DirectoryInfo(FailedAudioDir).GetFiles("*.wav")
+                         .OrderByDescending(f => f.Name).Skip(200))
+                old.Delete();
+        }
+        catch (Exception ex)
+        {
+            FileLogger.Error("Could not save untranscribed audio", ex);
         }
     }
 
@@ -515,6 +570,7 @@ public class AppOrchestrator : IDisposable
         }
 
         SttResult? result = null;
+        Exception? finalError = null;
         if (finalTooShort)
         {
             // Use an empty silence result — actual text comes from accumulated chunks
@@ -528,15 +584,14 @@ public class AppOrchestrator : IDisposable
             FileLogger.Info($"Sending to STT: provider={sttConfig.ProviderType}, model={sttConfig.Model}, audioSize={audioStream.Length}");
             var provider = _sttFactory.Create();
 
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             var transcribeTask = provider.TranscribeAsync(
                 audioStream,
                 _settings.Current.LanguageHint);
 
-            var completed = await Task.WhenAny(transcribeTask, Task.Delay(-1, cts.Token));
-            if (completed != transcribeTask)
+            if (!await WaitForSttAsync(transcribeTask, FinalWaitSeconds))
             {
-                throw new TimeoutException("Transcription timed out after 30 seconds");
+                _ = transcribeTask.ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                throw new TimeoutException("Transcription timed out");
             }
             result = await transcribeTask;
 
@@ -544,22 +599,11 @@ public class AppOrchestrator : IDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            // Don't give up yet: chunks from earlier in the recording may still have text to paste.
             FileLogger.Error("Transcription failed", ex);
-            _notifications.ShowError($"Transcription failed: {ex.Message}");
-
-            await _history.SaveAsync(new TranscriptRecord
-            {
-                Timestamp = DateTime.UtcNow,
-                Text = $"[Transcription failed: {ex.Message}]",
-                DetectedLanguage = "",
-                DurationSeconds = 0,
-                ProviderName = _settings.Current.SttProvider.ProviderType,
-                InsertionSucceeded = false,
-                TargetWindowName = targetWindow
-            });
-
-            SetState(AppState.Idle);
-            return;
+            finalError = ex;
+            SaveFailedAudio(audioStream.ToArray(), "end");
+            result = new SttResult("", "", TimeSpan.Zero, 1.0, 1.0); // treated as silence below
         }
         finally
         {
@@ -578,16 +622,41 @@ public class AppOrchestrator : IDisposable
                 FileLogger.Info($"Waiting for {remaining} of {pending.Length} chunk transcription(s)...");
 
             var all = Task.WhenAll(pending);
-            var grace = TimeSpan.FromSeconds(ChunkWaitGraceSeconds);
-            if (await Task.WhenAny(all, Task.Delay(grace)).ConfigureAwait(false) != all)
+            if (!await WaitForSttAsync(all, ChunkWaitGraceSeconds).ConfigureAwait(false))
             {
                 int late = pending.Count(t => !t.IsCompleted);
-                FileLogger.Info($"Gave up waiting after {ChunkWaitGraceSeconds}s — {late} chunk(s) still in flight; " +
+                FileLogger.Info($"Gave up waiting — {late} chunk(s) still in flight; " +
                                 "finishing with the text that did arrive.");
             }
 
             // Never leave a faulted task unobserved (chunk tasks catch internally, but be safe).
             _ = all.ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+        }
+
+        if (finalError != null)
+        {
+            bool haveChunks;
+            lock (_chunkResults) { haveChunks = _chunkResults.Count > 0; }
+            if (!haveChunks)
+            {
+                _notifications.ShowError(
+                    $"Transcription failed: {finalError.Message} The audio is saved in {FailedAudioDir}.");
+                await _history.SaveAsync(new TranscriptRecord
+                {
+                    Timestamp = DateTime.UtcNow,
+                    Text = $"[Transcription failed: {finalError.Message}]",
+                    DetectedLanguage = "",
+                    DurationSeconds = 0,
+                    ProviderName = _sttFactory.ActiveProviderType,
+                    InsertionSucceeded = false,
+                    TargetWindowName = targetWindow
+                });
+                _selectedPromptIndex = -1;
+                PromptChanged?.Invoke(this, null);
+                SetState(AppState.Idle);
+                return;
+            }
+            System.Threading.Interlocked.Increment(ref _chunkFailures); // paste what arrived, flagged incomplete
         }
 
         // Check if final segment is silence/noise (Whisper hallucinates Korean/Japanese on silence)
@@ -615,8 +684,8 @@ public class AppOrchestrator : IDisposable
             {
                 // Only include final segment if it's not silence
                 if (!finalIsSilence)
-                    _chunkResults.Add(result.Text);
-                combinedText = string.Join(" ", _chunkResults.Where(t => !string.IsNullOrWhiteSpace(t)));
+                    _chunkResults[int.MaxValue] = result.Text;
+                combinedText = string.Join(" ", _chunkResults.Values.Where(t => !string.IsNullOrWhiteSpace(t)));
                 FileLogger.Info($"Combined {_chunkResults.Count} chunks into final text ({combinedText.Length} chars)");
                 _chunkResults.Clear();
             }
@@ -642,8 +711,8 @@ public class AppOrchestrator : IDisposable
             FileLogger.Error($"{lostParts} chunk(s) of this recording never transcribed — the pasted text is incomplete.",
                 new InvalidOperationException("Chunk loss"));
             _notifications.ShowError(lostParts == 1
-                ? "Part of that recording failed to transcribe — some words are missing."
-                : $"{lostParts} parts of that recording failed to transcribe — some words are missing.");
+                ? $"Part of that recording failed to transcribe — some words are missing. The audio is saved in {FailedAudioDir}."
+                : $"{lostParts} parts of that recording failed to transcribe — some words are missing. The audio is saved in {FailedAudioDir}.");
         }
 
         result = result with { Text = combinedText };
@@ -671,11 +740,12 @@ public class AppOrchestrator : IDisposable
             return;
         }
 
-        // Track usage: Whisper cost = $0.006/min
+        // Track usage: Whisper cost = $0.006/min (local transcription is free)
         var usage = _settings.Current.Usage;
         usage.TranscriptionCount++;
         usage.TotalAudioMinutes += result.Duration.TotalMinutes;
-        usage.TotalWhisperCost += result.Duration.TotalMinutes * 0.006;
+        if (_sttFactory.ActiveProviderType != "local")
+            usage.TotalWhisperCost += result.Duration.TotalMinutes * 0.006;
 
         // Apply GPT post-processing if a prompt was selected
         string usedPromptName = "";
@@ -753,7 +823,7 @@ public class AppOrchestrator : IDisposable
             Text = result.Text,
             DetectedLanguage = result.DetectedLanguage,
             DurationSeconds = result.Duration.TotalSeconds,
-            ProviderName = _settings.Current.SttProvider.ProviderType,
+            ProviderName = _sttFactory.ActiveProviderType,
             InsertionSucceeded = insertionOk,
             TargetWindowName = targetWindow,
             PromptName = usedPromptName,
@@ -791,6 +861,8 @@ public class AppOrchestrator : IDisposable
                 if (_state is not (AppState.Transcribing or AppState.PostProcessing)) return;
                 var stuckFor = DateTime.UtcNow - _stateSinceUtc;
                 if (stuckFor.TotalSeconds < StuckRecoverySeconds) return;
+                if (_state == AppState.Transcribing && _sttFactory.IsLocalInUse
+                    && stuckFor.TotalSeconds < LocalStuckRecoverySeconds) return;
 
                 FileLogger.Error($"Stuck in {_state} for {stuckFor.TotalSeconds:F0}s — forcing back to Idle.",
                     new TimeoutException("Transcription cycle watchdog"));
@@ -864,6 +936,7 @@ public class AppOrchestrator : IDisposable
         _watchdog?.Dispose();
         _watchdog = null;
         _audio.SilenceDetected -= OnSilenceDetected;
+        _sttFactory.LocalFallbackStarted -= OnLocalFallbackStarted;
         _hotkeys.PromptSelected -= OnPromptSelected;
         _hotkeys.PromptReleased -= OnPromptReleased;
         _hotkeys.Dispose();

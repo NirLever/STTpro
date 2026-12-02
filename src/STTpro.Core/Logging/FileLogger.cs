@@ -8,7 +8,7 @@ public static class FileLogger
     static FileLogger()
     {
         var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-        var dir = Path.Combine(appData, "STTpro");
+        var dir = Environment.GetEnvironmentVariable("STTPRO_LOG_DIR") ?? Path.Combine(appData, "STTpro");
         Directory.CreateDirectory(dir);
         LogPath = Path.Combine(dir, "sttpro.log");
     }

@@ -45,7 +45,9 @@ public class GptPostProcessor : IPostProcessor
     {
         var config = _settings.Current.LlmProvider;
         var baseUrl = ApiProviders.GetEffectiveBaseUrl(config, isStt: false).TrimEnd('/');
+        // A key can only be shared when both sides use the same provider.
         var apiKeySlot = _settings.Current.UseSharedApiKey
+            && _settings.Current.SttProvider.ProviderType == config.ProviderType
             ? _settings.Current.SttProvider.ApiKeySlot
             : config.ApiKeySlot;
 

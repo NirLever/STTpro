@@ -30,7 +30,7 @@ public class DpapiCredentialStore
     /// <summary>
     /// Load an API key from a named slot. Falls back to legacy single-key file for "default" slot.
     /// </summary>
-    public string? LoadApiKey(string slot = "default")
+    public virtual string? LoadApiKey(string slot = "default")
     {
         var path = GetSlotPath(slot);
 

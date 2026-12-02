@@ -15,11 +15,14 @@ public class WhisperApiProvider : ISttProvider
     private readonly HttpClient _httpClient;
     private readonly string _model;
     private readonly string _baseUrl;
+    private readonly SttRetryPolicy _policy;
 
     public string DisplayName => "OpenAI-compatible Whisper";
 
-    public WhisperApiProvider(HttpClient httpClient, string model = "whisper-1", string baseUrl = "https://api.openai.com/v1")
+    public WhisperApiProvider(HttpClient httpClient, string model = "whisper-1", string baseUrl = "https://api.openai.com/v1",
+        SttRetryPolicy? policy = null)
     {
+        _policy = policy ?? SttRetryPolicy.Single;
         _httpClient = httpClient;
         _model = model;
         _baseUrl = baseUrl.TrimEnd('/');
@@ -30,9 +33,30 @@ public class WhisperApiProvider : ISttProvider
         string? languageHint = null,
         CancellationToken ct = default)
     {
+        // Read the audio once: every attempt sends its own copy, and the caller's stream is left
+        // open so it can be saved if transcription fails.
+        byte[] audio;
+        if (audioStream is MemoryStream memory)
+        {
+            audio = memory.ToArray();
+        }
+        else
+        {
+            using var copy = new MemoryStream();
+            await audioStream.CopyToAsync(copy, ct).ConfigureAwait(false);
+            audio = copy.ToArray();
+        }
+
+        double seconds = Math.Max(0, (audio.Length - 44) / 32000.0);
+        return await _policy.RunAsync((n, token) => SendAsync(audio, languageHint, n, token), seconds, ct)
+            .ConfigureAwait(false);
+    }
+
+    private async Task<SttResult> SendAsync(byte[] audio, string? languageHint, int attempt, CancellationToken ct)
+    {
         using var content = new MultipartFormDataContent();
 
-        var audioContent = new StreamContent(audioStream);
+        var audioContent = new ByteArrayContent(audio);
         audioContent.Headers.ContentType = new MediaTypeHeaderValue("audio/wav");
         content.Add(audioContent, "file", "audio.wav");
         content.Add(new StringContent(_model), "model");
@@ -46,15 +70,22 @@ public class WhisperApiProvider : ISttProvider
         content.Add(new StringContent("verbose_json"), "response_format");
 
         var endpoint = $"{_baseUrl}/audio/transcriptions";
-        FileLogger.Info($"Calling Whisper API: endpoint={endpoint}, model={_model}, language={languageHint ?? "auto"}");
+        FileLogger.Info($"Calling Whisper API: endpoint={endpoint}, model={_model}, language={languageHint ?? "auto"}, attempt={attempt}");
 
-        var response = await _httpClient.PostAsync(endpoint, content, ct);
+        using var response = await _httpClient.PostAsync(endpoint, content, ct).ConfigureAwait(false);
 
-        var json = await response.Content.ReadAsStringAsync(ct);
-        FileLogger.Info($"Whisper API response status: {response.StatusCode}");
+        var json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        FileLogger.Info($"Whisper API response status: {response.StatusCode} (attempt {attempt})");
         FileLogger.Info($"Whisper API response body: {json}");
 
-        response.EnsureSuccessStatusCode();
+        if (!response.IsSuccessStatusCode)
+        {
+            var (message, code) = ReadError(json);
+            message ??= $"The server returned {(int)response.StatusCode} ({response.ReasonPhrase}).";
+            if (IsKeyRejected((int)response.StatusCode, code))
+                throw new ApiKeyRejectedException(message, response.StatusCode);
+            throw new HttpRequestException(message, null, response.StatusCode);
+        }
 
         var result = JsonSerializer.Deserialize<WhisperResponse>(json, JsonOptions);
 
@@ -85,6 +116,28 @@ public class WhisperApiProvider : ISttProvider
             Duration: TimeSpan.FromSeconds(result?.Duration ?? 0),
             Confidence: 1.0,
             NoSpeechProbability: noSpeechProb);
+    }
+
+    // 429 also means "too many requests right now", which passes; only an exhausted quota is about the key.
+    private static bool IsKeyRejected(int status, string? code) =>
+        status is 401 or 402 or 403 ||
+        (status == 429 && code is "insufficient_quota" or "credit_balance_exhausted");
+
+    private static (string? Message, string? Code) ReadError(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var error = doc.RootElement.GetProperty("error");
+            string? Get(string name) =>
+                error.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+            var code = Get("type") == "insufficient_quota" ? "insufficient_quota" : Get("code");
+            return (Get("message"), code);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or KeyNotFoundException)
+        {
+            return (null, null);
+        }
     }
 
     private class WhisperResponse

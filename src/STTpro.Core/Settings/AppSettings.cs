@@ -80,6 +80,12 @@ public class AppSettings
     };
 
     /// <summary>
+    /// Python executable that has faster-whisper installed, for the "local" STT provider.
+    /// Null = the environment in %LOCALAPPDATA%\STTpro\whisper-venv.
+    /// </summary>
+    public string? LocalWhisperPython { get; set; }
+
+    /// <summary>
     /// LLM (post-processing / summarization) provider configuration.
     /// Default: OpenAI GPT. Can be a different provider than STT.
     /// </summary>
@@ -224,6 +230,7 @@ public static class ApiProviders
         new ProviderPreset("openai", "OpenAI", "https://api.openai.com/v1", new[] { "whisper-1", "gpt-4o-transcribe" }, SupportsStt: true, SupportsLlm: true),
         new ProviderPreset("groq", "Groq", "https://api.groq.com/openai/v1", new[] { "whisper-large-v3", "whisper-large-v3-turbo", "distil-whisper-large-v3-en" }, SupportsStt: true, SupportsLlm: true),
         new ProviderPreset("gemini", "Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", new[] { "gemini-2.0-flash" }, SupportsStt: true, SupportsLlm: true),
+        new ProviderPreset("local", "Local Whisper (this PC)", "http://127.0.0.1:8917/v1", new[] { "large-v3", "large-v3-turbo" }, SupportsStt: true, SupportsLlm: false),
         new ProviderPreset("custom", "Custom (OpenAI-compatible)", "", Array.Empty<string>(), SupportsStt: true, SupportsLlm: false),
     };
 

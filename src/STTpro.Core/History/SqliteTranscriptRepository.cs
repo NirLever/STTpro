@@ -84,7 +84,8 @@ public class SqliteTranscriptRepository : ITranscriptRepository
         await conn.OpenAsync();
 
         var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT * FROM transcripts ORDER BY id DESC LIMIT 1";
+        // "Paste last transcript" must never paste an error message.
+        cmd.CommandText = "SELECT * FROM transcripts WHERE text NOT LIKE '[Transcription failed%' ORDER BY id DESC LIMIT 1";
 
         await using var reader = await cmd.ExecuteReaderAsync();
         if (await reader.ReadAsync())
