@@ -337,6 +337,16 @@ public class TextOutputService : ITextOutputService
             "FileDrop", "FileNameW", "FileName", "Shell IDList Array", "Preferred DropEffect",
         };
 
+        // OLE embedding formats (Word, Excel, other apps with embedded objects). They are live
+        // storages, not byte streams: handing back a byte copy makes OleFlushClipboard crash with
+        // an access violation, which .NET cannot catch, so the whole app dies. Never restore them.
+        private static readonly HashSet<string> OleObjectFormats = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "Embed Source", "Embedded Object", "Object Descriptor",
+            "Link Source", "Link Source Descriptor", "Custom Link Source",
+            "Native", "OwnerLink", "ObjectLink",
+        };
+
         private List<(string Format, object Data)> _items;
 
         private ClipboardSnapshot(List<(string Format, object Data)> items) => _items = items;
@@ -361,6 +371,8 @@ public class TextOutputService : ITextOutputService
                     var formats = source?.GetFormats(false) ?? Array.Empty<string>();
                     foreach (var format in formats)
                     {
+                        if (OleObjectFormats.Contains(format))
+                            continue;
                         try
                         {
                             var copy = Detach(source!.GetData(format, false));
